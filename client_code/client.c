@@ -31,6 +31,91 @@ char decoded_str[BUFFER_SIZE];
 char ss_ip[INET_ADDRSTRLEN];
 int ss_port;
 
+
+// File data travels inside JSON as base64, so bytes that are zero or not valid UTF-8 survive.
+static const char b64_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *b64_encode_bytes(const unsigned char *data, size_t n)
+{
+    char *out = (char *)malloc(4 * ((n + 2) / 3) + 1);
+    if (out == NULL)
+        return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i += 3)
+    {
+        uint32_t v = (uint32_t)data[i] << 16;
+        if (i + 1 < n) v |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < n) v |= data[i + 2];
+        out[o++] = b64_chars[(v >> 18) & 63];
+        out[o++] = b64_chars[(v >> 12) & 63];
+        out[o++] = (i + 1 < n) ? b64_chars[(v >> 6) & 63] : '=';
+        out[o++] = (i + 2 < n) ? b64_chars[v & 63] : '=';
+    }
+    out[o] = '\0';
+    return out;
+}
+
+// Decodes into a malloc'd buffer; returns the length, or -1 if the text is not base64.
+static long b64_decode_bytes(const char *in, unsigned char **out)
+{
+    size_t n = strlen(in);
+    unsigned char *buf = (unsigned char *)malloc(n / 4 * 3 + 4);
+    if (buf == NULL)
+        return -1;
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n && in[i] != '='; i++)
+    {
+        const char *at = strchr(b64_chars, in[i]);
+        if (at == NULL || in[i] == '\0')
+        {
+            free(buf);
+            return -1;
+        }
+        acc = (acc << 6) | (uint32_t)(at - b64_chars);
+        bits += 6;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            buf[o++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    *out = buf;
+    return (long)o;
+}
+
+static void send_all_bytes(int sock, const char *buf, size_t len)
+{
+    while (len > 0)
+    {
+        int n = send(sock, buf, (int)len, 0);
+        if (n <= 0)
+            return;
+        buf += n;
+        len -= (size_t)n;
+    }
+}
+
+static void send_data_packet(int sock, const unsigned char *bytes, size_t n)
+{
+    char *encoded = b64_encode_bytes(bytes, n);
+    if (encoded == NULL)
+        return;
+    json_object *jobj = json_object_new_object();
+    json_object_object_add(jobj, "data", json_object_new_string(encoded));
+    json_object_object_add(jobj, "encoding", json_object_new_string("base64"));
+    json_object_object_add(jobj, "chunk_size", json_object_new_int((int)n));
+    json_object_object_add(jobj, "stop", json_object_new_int(0));
+    const char *json_str = json_object_to_json_string(jobj);
+    uint32_t length = (uint32_t)strlen(json_str);
+    uint32_t network_length = htonl(length);
+    send_all_bytes(sock, (const char *)&network_length, sizeof(network_length));
+    send_all_bytes(sock, json_str, length);
+    json_object_put(jobj);
+    free(encoded);
+}
+
 json_object *receive_response_partial(int socket)
 {
     uint32_t length;
@@ -814,6 +899,7 @@ int create_opn(int nm_sock, const char *path, const char *name, int flag)
             return -1;
         }
     }
+    return -1;
 }
 
 int copy_opn(int nm_sock, const char *src, const char *dest)
@@ -884,6 +970,7 @@ int copy_opn(int nm_sock, const char *src, const char *dest)
             }
         }
     }
+    return -1;
 }
 int delete_opn(int nm_sock, char *path)
 {
@@ -961,6 +1048,7 @@ int delete_opn(int nm_sock, char *path)
 
         return -1;
     }
+    return -1;
 }
 
 int list_all(int nm_sock)
@@ -1033,6 +1121,7 @@ int list_all(int nm_sock)
             }
         }
     }
+    return -1;
 }
 
 int file_info(int nm_sock, char *path, char *ss_ip, int *ss_port)
@@ -1134,40 +1223,16 @@ int stream_opn(int nm_sock, char *path, char *ss_ip, int *ss_port)
 
 void send_chunks_to_ss(int sock, char *path, char *data)
 {
-    int count = 0;
-    int chunk_size = 2000;
-    int datalen = strlen(data);
-    int bytes_sent = 0;
+    size_t datalen = strlen(data);
+    size_t bytes_sent = 0;
     while (bytes_sent < datalen)
     {
-        int current_chunk_size;
-        if ((datalen - bytes_sent) < chunk_size)
-        {
-            current_chunk_size = datalen - bytes_sent;
-        }
-        else
-        {
-            current_chunk_size = chunk_size;
-        }
-        char chunk[current_chunk_size + 1];
-        strncpy(chunk, &data[bytes_sent], current_chunk_size);
-        chunk[current_chunk_size] = '\0';
-        int final_chunk = (bytes_sent + current_chunk_size >= datalen) ? 1 : 0;
-        json_object *jobj = json_object_new_object();
-        json_object_object_add(jobj, "data", json_object_new_string(chunk));
-        json_object_object_add(jobj, "chunk_size", json_object_new_int(current_chunk_size));
-        json_object_object_add(jobj, "stop", json_object_new_int(0));
-        const char *json_str = json_object_to_json_string(jobj);
-        uint32_t length = strlen(json_str);
-        uint32_t network_length = htonl(length);
-
-        send(sock, &network_length, sizeof(network_length), 0);
-        send(sock, json_str, length, 0);
-        printf("%s", json_str);
-        bytes_sent += current_chunk_size;
-        count += current_chunk_size;
+        size_t current = datalen - bytes_sent < 2000 ? datalen - bytes_sent : 2000;
+        send_data_packet(sock, (const unsigned char *)&data[bytes_sent], current);
+        bytes_sent += current;
     }
 }
+
 void sendstop(int sock)
 {
     json_object *jobj = json_object_new_object();
@@ -1182,14 +1247,16 @@ void sendstop(int sock)
 
 void receive_print_chunk(int sock, char *path)
 {
-    char respstring[MAX_SIZE];
-    int characters_received = 0;
-    strcpy(respstring, "");
     while (1)
     {
-        int stop = 0;
         json_object *resp = receive_response(sock);
-
+        if (resp == NULL)
+        {
+            // the connection is gone; waiting for more would never end
+            printf("Lost the connection to the storage server\n");
+            break;
+        }
+        int stop = 0;
         struct json_object *statinteger;
         if (json_object_object_get_ex(resp, "stop", &statinteger))
         {
@@ -1199,45 +1266,47 @@ void receive_print_chunk(int sock, char *path)
                 printf("Received STOP packet, closing connection.\n");
             }
         }
-        const char *str = json_object_to_json_string(resp);
         json_object *status_object;
-        char data[5 * BUFFER_SIZE];
-        if (json_object_object_get_ex(resp, "status", &status_object))
+        if (!json_object_object_get_ex(resp, "status", &status_object))
         {
-            if (strcmp("success", json_object_get_string(status_object)) == 0)
-            {
-                if (stop)
-                    break;
-
-                json_object *data_object;
-
-                if (json_object_object_get_ex(resp, "data", &data_object))
-                {
-                    char str[5 * BUFFER_SIZE];
-                    strcpy(str, json_object_get_string(data_object));
-                    strcat(respstring, str);
-                    characters_received += strlen(data);
-                    if (strlen(respstring) >= MAX_SIZE - MAX_SIZE / 10)
-                    {
-                        printf("%s\n", respstring);
-                        strcpy(respstring, "");
-                    }
-                }
-            }
-            else
-            {
-                json_object *error_object;
-                if (json_object_object_get_ex(resp, "error", &error_object))
-                {
-                    printf("ERROR IN STORAGE SERVER : %s\n", json_object_get_string(error_object));
-                }
-
+            break;
+        }
+        if (strcmp("success", json_object_get_string(status_object)) == 0)
+        {
+            if (stop)
                 break;
+            json_object *data_object, *enc_object;
+            if (json_object_object_get_ex(resp, "data", &data_object))
+            {
+                const char *text = json_object_get_string(data_object);
+                if (json_object_object_get_ex(resp, "encoding", &enc_object) &&
+                    strcmp(json_object_get_string(enc_object), "base64") == 0)
+                {
+                    unsigned char *bytes = NULL;
+                    long n = b64_decode_bytes(text, &bytes);
+                    if (n > 0)
+                        fwrite(bytes, 1, (size_t)n, stdout);
+                    free(bytes);
+                }
+                else
+                {
+                    fputs(text, stdout);
+                }
             }
         }
+        else
+        {
+            json_object *error_object;
+            if (json_object_object_get_ex(resp, "error", &error_object))
+            {
+                printf("ERROR IN STORAGE SERVER : %s\n", json_object_get_string(error_object));
+            }
+            break;
+        }
     }
-    printf("%s\n", respstring);
+    printf("\n");
 }
+
 
 void client_ss_read_from_replica(int sock, char *path, int nm_sock, char *operation)
 {
@@ -1288,32 +1357,21 @@ void client_ss_read(int sock, char *path, int nm_sock, char *operation)
 
 int send_chunks_from_file(int sock, char *filepath)
 {
-
-    FILE *file = fopen(filepath, "r");
+    FILE *file = fopen(filepath, "rb");
     if (file == NULL)
     {
         return -1;
     }
-
-    char buffer[2000];
-    int bytes_read = 0;
-
-    while ((bytes_read = fread(buffer, 1, 2000, file)) > 0)
+    unsigned char buffer[2000];
+    size_t bytes_read = 0;
+    while ((bytes_read = fread(buffer, 1, sizeof(buffer), file)) > 0)
     {
-        json_object *jobj = json_object_new_object();
-        json_object_object_add(jobj, "data", json_object_new_string(buffer));
-        json_object_object_add(jobj, "chunk_size", json_object_new_int(bytes_read));
-        json_object_object_add(jobj, "stop", json_object_new_int(0));
-        const char *json_str = json_object_to_json_string(jobj);
-        uint32_t length = strlen(json_str);
-        uint32_t network_length = htonl(length);
-
-        send(sock, &network_length, sizeof(network_length), 0);
-        send(sock, json_str, length, 0);
+        send_data_packet(sock, buffer, bytes_read);
     }
-
     fclose(file);
+    return 0;
 }
+
 
 void client_ss_write_file(int sock, char *path, int appendflag, int syncflag, char *write_file_path, int nm_sock, char *operation)
 {
@@ -1377,10 +1435,11 @@ void client_ss_write_file(int sock, char *path, int appendflag, int syncflag, ch
         else
         {
             pending = 0;
-            send_final_ack_to_ns(nm_sock, operation);
             send_chunks_from_file(sock, write_file_path);
             sendstop(sock);
             json_object *response = receive_response(sock);
+            // only now is the data on disk, so only now may the naming server let others write
+            send_final_ack_to_ns(nm_sock, operation);
             struct json_object *statinteger;
             if (json_object_object_get_ex(response, "stop", &statinteger))
             {
@@ -1469,10 +1528,11 @@ void client_ss_write(int sock, char *path, int appendflag, int syncflag, char *d
         else
         {
             pending = 0;
-            send_final_ack_to_ns(nm_sock, operation);
             send_chunks_to_ss(sock, path, data);
             sendstop(sock);
             json_object *response = receive_response(sock);
+            // only now is the data on disk, so only now may the naming server let others write
+            send_final_ack_to_ns(nm_sock, operation);
             struct json_object *statinteger;
             if (json_object_object_get_ex(response, "stop", &statinteger))
             {
@@ -1623,15 +1683,20 @@ void client_ss_stream(int sock, char *path, int nm_sock, char *operation)
 
     json_object *init_response = receive_response_partial(sock);
     json_object *status_object;
-    json_object_object_get_ex(init_response, "status", &status_object);
-    if (strcmp("failure", json_object_get_string(status_object)) == 0)
+    if (init_response == NULL || !json_object_object_get_ex(init_response, "status", &status_object) ||
+        strcmp("failure", json_object_get_string(status_object)) == 0)
     {
         json_object *error_object;
-        if (json_object_object_get_ex(init_response, "error", &error_object))
+        if (init_response != NULL && json_object_object_get_ex(init_response, "error", &error_object))
         {
             printf("%s\n", json_object_get_string(error_object));
         }
-
+        else
+        {
+            printf("could not start streaming\n");
+        }
+        close(sock);
+        send_final_ack_to_ns(nm_sock, operation);   // otherwise the file stays locked for the next request
         return;
     }
     else
@@ -1686,25 +1751,25 @@ int main(int argc,char* argv[])
                 int connect_only_once_flag = 0;
                 // FILE* write_file;
                 printf("Enter the operation (read,write,delete,create,copy,stream,getfileinfo or list).. Enter STOP to exit : \n");
-                scanf("%s", operation);
+                scanf("%2047s", operation);
                 if (strcmp(operation, "read") == 0)
                 {
 
                     printf("Give path: ");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     result = read_opn(nm_sock, path, ss_ip, &ss_port);
                 }
                 else if (strcmp(operation, "write") == 0)
                 {
 
                     printf("Give path: ");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     printf("Priority write or not? type 0 or 1\n");
                     scanf("%d", &syncflag);
                     printf("Want to append or overwrite? type 0 or 1\n");
                     scanf("%d", &appendfg);
                     printf("What's your choice? Read from file or give input (String or File): ");
-                    scanf("%s", choice);
+                    scanf("%2047s", choice);
                     if (strcmp(choice, "String") == 0 || strcmp(choice, "string") == 0)
                     {
                         printf("Enter data\n");
@@ -1717,7 +1782,7 @@ int main(int argc,char* argv[])
                     {
                         filefg = 1;
                         printf("Please provide path of file to be read: ");
-                        scanf("%s", file_path);
+                        scanf("%2047s", file_path);
 
                         write_file = fopen(file_path, "rb");
                         if (write_file == NULL)
@@ -1733,7 +1798,7 @@ int main(int argc,char* argv[])
                 {
 
                     printf("Give path: ");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     r1 = delete_opn(nm_sock, path);
                     // close(nm_sock);
                 }
@@ -1741,10 +1806,10 @@ int main(int argc,char* argv[])
                 {
 
                     printf("Give path:\n");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     strcat(path, "/");
                     printf("Give name:\n");
-                    scanf("%s", name);
+                    scanf("%2047s", name);
                     int flag;
                     printf("Enter 1 for creating directory or 0 for creating file\n");
                     scanf("%d", &flag);
@@ -1755,9 +1820,9 @@ int main(int argc,char* argv[])
                 {
 
                     printf("Give src path: ");
-                    scanf("%s", src);
+                    scanf("%2047s", src);
                     printf("Give dest: ");
-                    scanf("%s", dest);
+                    scanf("%2047s", dest);
                     r1 = copy_opn(nm_sock, src, dest);
                     // close(nm_sock);
                 }
@@ -1765,13 +1830,13 @@ int main(int argc,char* argv[])
                 {
 
                     printf("Give audio file path: \n");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     result = stream_opn(nm_sock, path, ss_ip, &ss_port);
                 }
                 else if (strcmp(operation, "getfileinfo") == 0)
                 {
                     printf("Give path\n");
-                    scanf("%s", path);
+                    scanf("%2047s", path);
                     result = file_info(nm_sock, path, ss_ip, &ss_port);
                 }
                 else if (strcmp(operation, "list") == 0)
@@ -1814,7 +1879,7 @@ int main(int argc,char* argv[])
                     {
                         client_ss_fileinfo(ss_sock, path, nm_sock, operation);
                     }
-                    else if (operation, "stream")
+                    else if (strcmp(operation, "stream") == 0)
                     {
                         client_ss_stream(ss_sock, path, nm_sock, operation);
                     }

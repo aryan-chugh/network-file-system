@@ -38,6 +38,9 @@ LRUCache* lru_cache_create(int capacity) {
     cache->tail = create_node("", NULL);
     cache->head->next = cache->tail;
     cache->tail->prev = cache->head;
+
+    pthread_mutex_init(&cache->lock, NULL);
+    cache->generation = 0;
     
     return cache;
 }
@@ -79,7 +82,7 @@ static void hash_put(LRUCache* cache, const char* key, CacheNode* node) {
     
     // Create new entry
     HashEntryCache* new_entry = (HashEntryCache*)malloc(sizeof(HashEntryCache));
-    strcpy(new_entry->key, key);
+    new_entry->key = strdup(key);
     new_entry->node = node;
     new_entry->next = cache->hash_table[index];
     cache->hash_table[index] = new_entry;
@@ -112,6 +115,7 @@ static void hash_remove(LRUCache* cache, const char *key) {
             } else {
                 cache->hash_table[index] = entry->next;
             }
+            free(entry->key);
             free(entry);
             return;
         }
@@ -121,20 +125,28 @@ static void hash_remove(LRUCache* cache, const char *key) {
 }
 
 // Get value from cache
-TreeNode* lru_cache_get(LRUCache* cache, const char *key) {
+TreeNode* lru_cache_get(LRUCache* cache, const char *key, unsigned long* generation) {
+    pthread_mutex_lock(&cache->lock);
+    TreeNode* value = NULL;
     CacheNode* node = hash_get(cache, key);
-    if (node == NULL) {
-        return NULL;
+    if (node != NULL) {
+        move_to_front(cache, node);
+        value = node->value;
     }
-    
-    move_to_front(cache, node);
-    return node->value;
+    *generation = cache->generation;
+    pthread_mutex_unlock(&cache->lock);
+    return value;
 }
 
 // Put value in cache
-void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value) {
+void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value, unsigned long generation) {
+    pthread_mutex_lock(&cache->lock);
+    if (generation != cache->generation) {   // the tree changed while we were walking it
+        pthread_mutex_unlock(&cache->lock);
+        return;
+    }
     CacheNode* node = hash_get(cache, key);
-    
+
     if (node != NULL) {
         // Update existing node
         node->value = value;
@@ -145,7 +157,7 @@ void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value) {
         hash_put(cache, key, new_node);
         add_node(cache, new_node);
         cache->size++;
-        
+
         // Remove least recently used if capacity exceeded
         if (cache->size > cache->capacity) {
             CacheNode* lru = cache->tail->prev;
@@ -155,33 +167,33 @@ void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value) {
             cache->size--;
         }
     }
+    pthread_mutex_unlock(&cache->lock);
+}
+
+// Drop every entry. Called whenever nodes leave the tree: removing a directory also
+// invalidates everything under it, and removals are rare, so clearing is the safe choice.
+void lru_cache_clear(LRUCache* cache) {
+    pthread_mutex_lock(&cache->lock);
+    CacheNode* current = cache->head->next;
+    while (current != cache->tail) {
+        CacheNode* next = current->next;
+        hash_remove(cache, current->key);
+        free(current);
+        current = next;
+    }
+    cache->head->next = cache->tail;
+    cache->tail->prev = cache->head;
+    cache->size = 0;
+    cache->generation++;
+    pthread_mutex_unlock(&cache->lock);
 }
 
 // Free all memory used by cache
 void lru_cache_free(LRUCache* cache) {
-    // Free all nodes
-    CacheNode* current = cache->head->next;
-    while (current != cache->tail) {
-        CacheNode* next = current->next;
-        free(current);
-        current = next;
-    }
-    
-    // Free dummy nodes
+    lru_cache_clear(cache);
+    pthread_mutex_destroy(&cache->lock);
     free(cache->head);
     free(cache->tail);
-    
-    // Free hash table entries
-    for (int i = 0; i < cache->hash_size; i++) {
-        HashEntryCache* entry = cache->hash_table[i];
-        while (entry != NULL) {
-            HashEntryCache* next = entry->next;
-            free(entry);
-            entry = next;
-        }
-    }
-    
-    // Free hash table and cache structure
     free(cache->hash_table);
     free(cache);
 }

@@ -29,6 +29,11 @@
 
 #define MAX_BACKUP_OF 10
 
+#define HEARTBEAT_INTERVAL 5    // seconds between heartbeats (storage_server.c uses the same)
+#define HEARTBEAT_TIMEOUT 20    // silence after which a storage server is treated as dead
+#define BACKUP_INTERVAL 25      // seconds between rounds of copying changed files to the replicas
+#define REPLICA_FRESH_SECONDS 30 // a replica serves balanced reads once the file has been unchanged this long
+
 typedef struct pair{
     int sid;   //jonsa backup krra h
     int for_backup;
@@ -46,6 +51,7 @@ typedef struct TreeNode {
 
     int server_count;
     int is_written_to;
+    time_t last_modified;   // last create / write / copy, used by the read load balancer
 
     bool only_read;
 } TreeNode;
@@ -57,6 +63,7 @@ typedef struct StorageServer StorageServer;
 
 typedef struct Request {
     int reqid;
+    int is_write;
     Client *client_associated;
     StorageServer *server_associated;
     TreeNode *corr_node;
@@ -97,6 +104,7 @@ typedef struct StorageServer{
     Request processing_requests[256];
 
     int backup_load;
+    int backup_thread_started;
 
     struct StorageServer *backup1;
     struct StorageServer *backup2;
@@ -138,6 +146,8 @@ typedef struct {
     CacheNode* tail;      // Dummy tail
     HashEntryCache** hash_table;
     int hash_size;
+    pthread_mutex_t lock;       // connections run on separate threads
+    unsigned long generation;   // bumped on every clear
 } LRUCache;
 
 
@@ -172,8 +182,11 @@ static void move_to_front(LRUCache* cache, CacheNode* node) ;
 static void hash_put(LRUCache* cache, const char *key, CacheNode* node);
 static CacheNode* hash_get(LRUCache* cache, const char *key);
 static void hash_remove(LRUCache* cache, const char *key);
-TreeNode* lru_cache_get(LRUCache* cache, const char *key);
-void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value);
+// get returns NULL on a miss and reports the current generation; put is ignored
+// if the cache has been cleared since, so a node removed mid-walk is never stored.
+TreeNode* lru_cache_get(LRUCache* cache, const char *key, unsigned long* generation);
+void lru_cache_put(LRUCache* cache, const char *key, TreeNode* value, unsigned long generation);
+void lru_cache_clear(LRUCache* cache);
 void lru_cache_free(LRUCache* cache);
 
 int handle_path_replication(int primary_ss_id);

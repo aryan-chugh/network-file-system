@@ -16,6 +16,8 @@
 #include <limits.h> // Add this header for PATH_MAX
 #include <stdbool.h> // Add this header for bool type
 #include <ctype.h>
+#include <stdint.h>
+#include <signal.h>
 
 #define PATH_MAX 4096
 #define MAX_PATHS 1000
@@ -28,6 +30,8 @@
 #define CHUNK_SIZE 2000
 #define DATA_SIZE_TO_SHIFT_WRITE_STYLE 10000
 #define AUDIO_CHUNK_SIZE 4096
+#define PATH_BUF 1100
+#define MAX_MESSAGE_BYTES (64u * 1024u * 1024u)
 
 
 // Get file information (size and permissions)
@@ -111,31 +115,49 @@ void print_binary(const unsigned char *data, size_t length);
 int backup_files_from_storage_server(char *storage_ip, int storage_port, json_object *paths_array, json_object *types_array,char*parent_directory);
 int copy_replica_from_another_storage_server(char*storage_ip,int storage_port,char*path,char*destination_path,char*replica_path);
 
+char* base64_encode(const unsigned char* data, size_t length);
+static long base64_decode(const char* in, unsigned char** out);
+static int packet_bytes(json_object* pkt, unsigned char** bytes, size_t* len);
+static void send_data_chunk(int fd, const unsigned char* buf, size_t n);
+static void send_failure(int fd, const char* message);
+static int is_safe_path(const char* p);
+static void build_list_response(const char* raw_path, json_object* response);
+void add_paths_recursively(char* base_path, char* current_path, json_object** paths_array_ptr, json_object** types_array_ptr);
+static int fetch_remote_file(const char* ip, int port, const char* code, const char* remote_path, const char* dest_path);
+static int restore_from_replica(const char* ip, int port, const char* replica_folder);
+
+static int recv_all(int s, char* buf, size_t len) {
+    while (len > 0) {
+        int n = recv(s, buf, (int)len, 0);
+        if (n <= 0) return -1;      // 0 is an orderly close, not data
+        buf += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 json_object* receive_request(int socket) {
     uint32_t length;
-    if (recv(socket, &length, sizeof(length), 0) < 0) {
+    if (recv_all(socket, (char*)&length, sizeof(length)) != 0) return NULL;
+    length = ntohl(length);
+    if (length > MAX_MESSAGE_BYTES) return NULL;
+    char* buffer = (char*)malloc((size_t)length + 1);
+    if (buffer == NULL) return NULL;
+    if (recv_all(socket, buffer, length) != 0) {
+        free(buffer);
         return NULL;
     }
-    length = ntohl(length);
-
-    char* buffer = (char*)malloc(length + 1);
-    int total_received = 0;
-    while (total_received < length) {
-        int received = recv(socket, buffer + total_received, length - total_received, 0);
-        if (received < 0) {
-            free(buffer);
-            return NULL;
-        }
-        total_received += received;
-    }
     buffer[length] = '\0';
-    printf("|%s|\n",buffer);
+    printf("|%.200s|\n", buffer);
     json_object* request = json_tokener_parse(buffer);
     free(buffer);
     return request;
 }
 
 
+
+
+static void* send_heartbeats(void* arg);
 
 int main(int argc, char* argv[]) {
     if (argc < 5) {
@@ -150,18 +172,28 @@ int main(int argc, char* argv[]) {
     server.client_port = atoi(argv[4]);
     server.path_count = 0;
     FILE*config_file = fopen("configuration.txt","r");
-    if(config_file == NULL){
-        printf("unable to open configuration file\n");
-    }
     char ss_id_array[100];
-    if(fgets(ss_id_array,sizeof(ss_id_array),config_file)){
-        SS_ID = atoi(ss_id_array);
+    if(config_file == NULL){
+        printf("unable to open configuration file, registering as a new server\n");
     }
-    fclose(config_file);
+    else {
+        if(fgets(ss_id_array,sizeof(ss_id_array),config_file)){
+            SS_ID = atoi(ss_id_array);
+        }
+        fclose(config_file);
+    }
+    signal(SIGPIPE, SIG_IGN);   // a closed connection must give a send() error, not kill the server
     server.server_id = SS_ID;
 
     // get_local_ip
-    strcpy(server.ip_address, get_local_ip());
+    {
+        char* local_ip = get_local_ip();
+        if (local_ip == NULL) {
+            printf("could not find this machine's address\n");
+            return 1;
+        }
+        snprintf(server.ip_address, sizeof(server.ip_address), "%s", local_ip);
+    }
     FILE *availaible_paths_file = fopen(availaible_paths_file_name, "r");
     if (!availaible_paths_file) {
         perror("Error opening file");
@@ -185,6 +217,14 @@ int main(int argc, char* argv[]) {
 
     print_server_info(&server);
 
+    // Listen first: the moment the naming server hears about this server it may tell
+    // the other servers to copy from it.
+    client_socket = initialize_socket(server.client_port);
+    if (client_socket < 0) {
+        printf("Failed to initialize client socket\n");
+        return 1;
+    }
+
     // Connect to naming server
     nm_socket = connect_to_naming_server(argv[2], server.nm_port);
     if (nm_socket < 0) {
@@ -194,14 +234,6 @@ int main(int argc, char* argv[]) {
 
     // Register with naming server
     register_with_naming_server(&server, nm_socket);
-
-    // Initialize client socket
-    client_socket = initialize_socket(server.client_port);
-    if (client_socket < 0) {
-        printf("Failed to initialize client socket\n");
-        close(nm_socket);
-        return 1;
-    }
 
     // Initialize client thread arrays
     memset(client_threads, 0, sizeof(client_threads));
@@ -221,6 +253,13 @@ int main(int argc, char* argv[]) {
     }
     pthread_detach(client_thread);
 
+    pthread_t heartbeat_thread;
+    if (pthread_create(&heartbeat_thread, NULL, send_heartbeats, NULL) != 0) {
+        printf("Failed to create heartbeat thread\n");
+        return 1;
+    }
+    pthread_detach(heartbeat_thread);
+
     printf("Storage Server %d initialized and running\n", server.server_id);
 
     // Main loop
@@ -232,14 +271,13 @@ int main(int argc, char* argv[]) {
         printf("waiting\n");
         json_object* nm_response = receive_request(nm_socket);
         if(nm_response == NULL){
-            
-            // return 0;
-            continue;
+            printf("the naming server closed the connection, shutting down\n");
+            break;
         }
         
         char*error = malloc(sizeof(char)*1000);
         strcpy(error,"No error");
-        char*path = malloc(sizeof(char)*256);
+        char*path = malloc(PATH_BUF);
         int request_id = -1;
         json_object*request_id_object;
         int response_code = 1;
@@ -265,7 +303,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 if(json_object_object_get_ex(nm_response,"path",&path_object)){
-                    strcpy(path,json_object_get_string(path_object));
+                    snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
                     // add_base(&path);
                 }
                 else{
@@ -322,17 +360,17 @@ int main(int argc, char* argv[]) {
                 }
                 
                 if(json_object_object_get_ex(nm_response,"path",&path_object)){
-                    strcpy(path,json_object_get_string(path_object));
+                    snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
             
                     // if(!validate_path(path)){
                     //     response_code = 0;
                     //     strcpy(error,"invalid path for deletion");
                     // }
                     // add_base(&path);
-                    if(!is_path_in_current_directory(path)){
+                    if(!is_safe_path(path) || !is_path_in_current_directory(path)){
                         strcpy(error,"Invalid path");
                         response_code  = 0;
-                    }                    
+                    }
                 }
                 else{
                     response_code = 0;
@@ -347,10 +385,12 @@ int main(int argc, char* argv[]) {
                     response_code = 0;
                 }
 
-                int res = delete_path(path);
-                if(res == -1){
-                    response_code = 0;
-                    strcpy(error,"Not able to delete file ");
+                if(response_code == 1){
+                    int res = delete_path(path);
+                    if(res != 0){
+                        response_code = 0;
+                        strcpy(error,"Not able to delete file ");
+                    }
                 }
                 if(response_code == 1){
                     send_naming_work_to_ns("naming_server_related","success",error,request_id,client_id,"delete",path,-1);
@@ -368,10 +408,10 @@ int main(int argc, char* argv[]) {
                 json_object*storage_port_object;
                 json_object*destination_path_object;
                 json_object*storage_ss_id_object;
-                char*storage_ip = malloc(sizeof(char)*40);
+                char*storage_ip = malloc(100);
                 int storage_port;
                 int storage_ss_id;
-                char*destination_path = malloc(sizeof(char)*256);
+                char*destination_path = malloc(PATH_BUF);
                 
                 if(json_object_object_get_ex(nm_response,"client_id",&client_id_object)){
                     client_id = json_object_get_int(client_id_object);
@@ -382,7 +422,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 if(json_object_object_get_ex(nm_response,"storage_path",&path_object)){
-                    strcpy(path,json_object_get_string(path_object));
+                    snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
                 }
                 else{
                     response_code = 0;
@@ -390,7 +430,7 @@ int main(int argc, char* argv[]) {
                 }   
 
                 if(json_object_object_get_ex(nm_response,"storage_ip",&storage_ip_object)){
-                    strcpy(storage_ip,json_object_get_string(storage_ip_object));
+                    snprintf(storage_ip,100,"%s",json_object_get_string(storage_ip_object));
                 }
                 else{
                     response_code = 0;
@@ -404,7 +444,7 @@ int main(int argc, char* argv[]) {
                     strcpy(error,"Not able to extract port for storage server");
                 }
                 if(json_object_object_get_ex(nm_response,"destination_path",&destination_path_object)){
-                    strcpy(destination_path,json_object_get_string(destination_path_object));
+                    snprintf(destination_path,PATH_BUF,"%s",json_object_get_string(destination_path_object));
                     // if(!validate_path(destination_path)){
                     //     strcpy(error,"destination path not valid");
                     //     response_code =0;
@@ -428,8 +468,8 @@ int main(int argc, char* argv[]) {
                     response_code = 0;
                 }
 
-                int res = copy_from_another_storage_server(storage_ip,storage_port,path,destination_path);
-                if(res == -1){
+                int res = (response_code == 1) ? copy_from_another_storage_server(storage_ip,storage_port,path,destination_path) : 0;
+                if(res != 1){
                     response_code = 0;
                     strcpy(error,"unable to copy from storage server");
                 }
@@ -455,10 +495,10 @@ int main(int argc, char* argv[]) {
                 json_object*storage_port_object;
                 json_object*destination_path_object;
                 json_object*storage_ss_id_object;
-                char*storage_ip = malloc(sizeof(char)*40);
+                char*storage_ip = malloc(100);
                 int storage_port;
                 int storage_ss_id;
-                char*destination_path = malloc(sizeof(char)*256);
+                char*destination_path = malloc(PATH_BUF);
                 
                 if(json_object_object_get_ex(nm_response,"client_id",&client_id_object)){
                     client_id = json_object_get_int(client_id_object);
@@ -469,7 +509,7 @@ int main(int argc, char* argv[]) {
                 }
 
                 if(json_object_object_get_ex(nm_response,"storage_path",&path_object)){
-                    strcpy(path,json_object_get_string(path_object));
+                    snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
                 }
                 else{
                     response_code = 0;
@@ -477,7 +517,7 @@ int main(int argc, char* argv[]) {
                 }   
 
                 if(json_object_object_get_ex(nm_response,"storage_ip",&storage_ip_object)){
-                    strcpy(storage_ip,json_object_get_string(storage_ip_object));
+                    snprintf(storage_ip,100,"%s",json_object_get_string(storage_ip_object));
                 }
                 else{
                     response_code = 0;
@@ -491,7 +531,7 @@ int main(int argc, char* argv[]) {
                     strcpy(error,"Not able to extract port for storage server");
                 }
                 if(json_object_object_get_ex(nm_response,"destination_path",&destination_path_object)){
-                    strcpy(destination_path,json_object_get_string(destination_path_object));
+                    snprintf(destination_path,PATH_BUF,"%s",json_object_get_string(destination_path_object));
                     // if(!validate_path(destination_path)){
                     //     strcpy(error,"destination path not valid");
                     //     response_code =0;
@@ -515,8 +555,8 @@ int main(int argc, char* argv[]) {
                     response_code = 0;
                 }
 
-                int res = copy_replica_from_another_storage_server(storage_ip,storage_port,path,"myserver/",destination_path);
-                if(res == -1){
+                int res = (response_code == 1) ? restore_from_replica(storage_ip,storage_port,destination_path) : 0;
+                if(res != 1){
                     response_code = 0;
                     strcpy(error,"unable to copy from storage server");
                 }
@@ -538,39 +578,16 @@ int main(int argc, char* argv[]) {
             }
             else if(strcmp("list_all",request_code) == 0){
                 json_object* response = json_object_new_object();
-                json_object* paths_array = json_object_new_array();
-                json_object* types_array = json_object_new_array();
                 json_object*list_path_object;
-                char list_path[1024];
                 if(json_object_object_get_ex(nm_response,"path",&list_path_object)){
-                    strcpy(list_path,json_object_get_string(list_path_object));
-                    // if(!directory_exists(list_path)){
-                    //     response_code=0;
-                    //     strcpy(error,"root directory not valid");
-                    // }
-                }
-                else{
-                    strcpy(error,"not able to extract path");
-                    response_code =0;
-                }
-                
-                if(response_code = 1){
-                    add_paths_recursively(list_path,list_path, &paths_array,&types_array);
-                    json_object_object_add(response, "status", json_object_new_string("success"));
-                    json_object_object_add(response, "paths", paths_array);
-                    json_object_object_add(response, "types", types_array);
-                    
-                    send_to_naming_server(response);
-                    // // json_object_put(response);
+                    build_list_response(json_object_get_string(list_path_object), response);
                 }
                 else{
                     json_object_object_add(response, "status", json_object_new_string("failure"));
-                    json_object_object_add(response, "error", json_object_new_string(error));
-                    
-                    send_to_naming_server(response);
-                    // // json_object_put(response);
+                    json_object_object_add(response, "error", json_object_new_string("not able to extract path"));
                 }
-               
+                send_to_naming_server(response);
+                json_object_put(response);
             }
             else if(strcmp("replica",request_code) == 0){
                 json_object*parent_directory_object;
@@ -583,7 +600,7 @@ int main(int argc, char* argv[]) {
                 int storage_port;
                 printf("replica started\n");
                 if(json_object_object_get_ex(nm_response,"parent_directory",&parent_directory_object)){
-                    strcpy(parent_directory,json_object_get_string(parent_directory_object));
+                    snprintf(parent_directory,sizeof(parent_directory),"%s",json_object_get_string(parent_directory_object));
                 }
                 else{
                     response_code = 0;
@@ -599,7 +616,7 @@ int main(int argc, char* argv[]) {
                 printf("r2\n");
 
                 if(json_object_object_get_ex(nm_response,"storage_ip",&storage_ip_object)){
-                    strcpy(storage_ip,json_object_get_string(storage_ip_object));
+                    snprintf(storage_ip,100,"%s",json_object_get_string(storage_ip_object));
                 }
                 else{
                     response_code = 0;
@@ -681,7 +698,7 @@ void* handle_single_client(void* arg) {
         int response_code = 1;
         char*error = malloc(sizeof(char)*1000);
         strcpy(error,"No Error");
-        char*path = malloc(sizeof(char)*256);
+        char*path = malloc(PATH_BUF);
         if(strcmp("read",request_code) == 0){
             
             if(json_object_object_get_ex(client_request,"client_id",&client_id_object)){
@@ -696,7 +713,7 @@ void* handle_single_client(void* arg) {
             json_object*path_object;
             
             if(json_object_object_get_ex(client_request,"path",&path_object)){
-                strcpy(path,json_object_get_string(path_object));
+                snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
                 if(!validate_path(path)){
                     response_code = 0;
                     strcpy(error,"Invalid path");
@@ -738,7 +755,11 @@ void* handle_single_client(void* arg) {
             json_object*path_object;
             
             if(json_object_object_get_ex(client_request,"path",&path_object)){
-                strcpy(path,json_object_get_string(path_object));
+                snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
+                if(!is_safe_path(path)){
+                    strcpy(error,"Invalid path");
+                    response_code = 0;
+                }
                 // if(!validate_path(path)){
                 //     response_code = 0;
                 //     strcpy(error,"Invalid path");
@@ -788,8 +809,7 @@ void* handle_single_client(void* arg) {
             }
             
             if(json_object_object_get_ex(client_request,"path",&path_object)){
-                strncpy(path, json_object_get_string(path_object), 255);
-                path[255] = '\0'; // Null-terminate explicitly
+                snprintf(path, PATH_BUF, "%s", json_object_get_string(path_object));
                 
                 if(!validate_path(path)){
                     response_code = 0;
@@ -875,7 +895,7 @@ void* handle_single_client(void* arg) {
             }
 
             if(json_object_object_get_ex(client_request,"path",&path_object)){
-                strcpy(path,json_object_get_string(path_object));
+                snprintf(path,PATH_BUF,"%s",json_object_get_string(path_object));
                 if(!validate_path(path)){
                     response_code =0;
                     strcpy(error,"Invalid Path");
@@ -1051,29 +1071,16 @@ void* handle_single_client(void* arg) {
         }
         else if(strcmp("list_all",request_code) == 0){
             json_object* response = json_object_new_object();
-            json_object* paths_array = json_object_new_array();
-            json_object* types_array = json_object_new_array();
             json_object*list_path_object;
-            char list_path[1024];
             if(json_object_object_get_ex(client_request,"path",&list_path_object)){
-                strcpy(list_path,json_object_get_string(list_path_object));
-                // if(!directory_exists(list_path)){
-                //     response_code=0;
-                //     strcpy(error,"root directory not valid");
-                // }
+                build_list_response(json_object_get_string(list_path_object), response);
             }
-          
-            
-            add_paths_recursively(list_path,list_path, &paths_array,&types_array);
-            
-            json_object_object_add(response, "status", json_object_new_string("success"));
-            json_object_object_add(response, "paths", paths_array);
-            json_object_object_add(response, "types", types_array);
-
+            else{
+                json_object_object_add(response, "status", json_object_new_string("failure"));
+                json_object_object_add(response, "error", json_object_new_string("not able to extract path"));
+            }
             send_to_client(response,client->client_fd);
-            // // json_object_put(response);
-            // // json_object_put(paths_array);
-            // // json_object_put(types_array);
+            json_object_put(response);
         }
         free(error);
 
@@ -1249,6 +1256,8 @@ void register_with_naming_server(StorageServer* server, int nm_socket) {
     json_object_object_add(request, "nm_port", json_object_new_int(server->nm_port));
     json_object_object_add(request, "client_port", json_object_new_int(server->client_port));
     json_object_object_add(request,"ss_id",json_object_new_int(SS_ID));
+    // false when every listed path is gone: a server that lost its disk asks to be restored
+    json_object_object_add(request,"has_data",json_object_new_int(server->path_count > 0));
 
     // Create the "accessible_paths" array and add paths to it
     json_object *paths_array = json_object_new_array();
@@ -1288,26 +1297,23 @@ void register_with_naming_server(StorageServer* server, int nm_socket) {
 }
 int validate_path(const char *path) {
     char full_path[PATH_MAX];
-
     // Construct the full path by prepending "myserver/" to the input path
     snprintf(full_path, sizeof(full_path), "%s%s", BASE_DIR, path);
+    if (!is_safe_path(full_path)) return 0;   // no "..", no backslashes, no drive letters
 
-    // Attempt to open the path as a directory
     DIR *dir = opendir(full_path);
     if (dir) {
         closedir(dir);
         return 1;  // Path is a valid directory within myserver
     }
-
-    // Attempt to open the path as a file
     FILE *file = fopen(full_path, "r");
     if (file) {
         fclose(file);
         return 1;  // Path is a valid file within myserver
     }
-
-    return 0;  // Path is neither a valid directory nor file within myserver
+    return 0;
 }
+
 
 void print_server_info(StorageServer* server) {
     printf("\nStorage Server Information:\n");
@@ -1364,7 +1370,7 @@ char* get_local_ip() {
 
 // Create an empty file or directory
 int create_empty(const char* path, int is_directory) {
-    char tmp[256];
+    char tmp[1024];
     char* p = NULL;
     size_t len;
     struct stat path_stat;
@@ -1558,328 +1564,136 @@ int copy_path(const char* source_path, const char* dest_path) {
 // Returns: -1 on error, file size on success
 // buffer is allocated by the function and must be freed by caller
 ssize_t read_file_for_client(char*error,int client_fd,char* path) {
-    char buffer[MAX_READ];
+    unsigned char buffer[CHUNK_SIZE];
     FILE* file = fopen(path, "rb");
     if (file == NULL) {
+        snprintf(error, 1000, "unable to open the file");
+        send_failure(client_fd, error);        // without this the client would wait for ever
         return -1;
     }
-
-    // Get file size
-    fseek(file, 0, SEEK_END);
-    ssize_t file_size = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    // printf("1\n");
-    if (file_size < 0) {
-        fclose(file);
-        strcpy(error,"unable to get file size ");
-        json_object*response = json_object_new_object();
-        json_object_object_add(response , "status",json_object_new_string("failure"));
-        json_object_object_add(response , "error",json_object_new_string(error));
-        json_object_object_add(response , "stop",json_object_new_int(1));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
-        return -1;
+    ssize_t total = 0;
+    size_t n;
+    while ((n = fread(buffer, 1, sizeof(buffer), file)) > 0) {
+        send_data_chunk(client_fd, buffer, n);
+        total += (ssize_t)n;
     }
-    else if(file_size == 0){
-        json_object*response = json_object_new_object();
-        json_object_object_add(response , "status",json_object_new_string("success"));
-        json_object_object_add(response,"data",json_object_new_string(""));
-        json_object_object_add(response,"stop",json_object_new_int(0));
-        json_object_object_add(response,"chunk_size",json_object_new_int(0));
-        send_to_client(response,client_fd);
-    }
-    // printf("2\n");
-    int bytes_read =0;
-    int chunk_size =0;
-    while( ( chunk_size = fread(buffer,1,CHUNK_SIZE,file)) > 0){
-        bytes_read+=chunk_size;
-        buffer[chunk_size] = '\0';
-        json_object*response = json_object_new_object();
-        json_object_object_add(response , "status",json_object_new_string("success"));
-        json_object_object_add(response,"data",json_object_new_string(buffer));
-        json_object_object_add(response,"stop",json_object_new_int(0));
-        json_object_object_add(response,"chunk_size",json_object_new_int(chunk_size));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
-    }
-    // printf("3\n");
-    
+    if (total == 0) send_data_chunk(client_fd, buffer, 0);    // an empty file is one empty chunk
     if (ferror(file)) {
         fclose(file);
-        strcpy(error,"something wrong occurred while reading file");
-        json_object*response = json_object_new_object();
-        json_object_object_add(response , "status",json_object_new_string("failure"));
-        json_object_object_add(response , "error",json_object_new_string(error));
-        json_object_object_add(response , "stop",json_object_new_int(1));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
+        snprintf(error, 1000, "something wrong occurred while reading file");
+        send_failure(client_fd, error);
         return -1;
     }
-
-    // printf("4\n");
-    if (bytes_read != file_size) {
-        fclose(file);
-        strcpy(error,"unable to read the file completely");
-        json_object*response = json_object_new_object();
-        json_object_object_add(response , "status",json_object_new_string("failure"));
-        json_object_object_add(response , "error",json_object_new_string(error));
-        json_object_object_add(response , "stop",json_object_new_int(1));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
-        return -1;
-    }
-    // printf("5\n");
-
+    fclose(file);
     json_object*response = json_object_new_object();
     json_object_object_add(response , "status",json_object_new_string("success"));
     json_object_object_add(response,"stop",json_object_new_int(1));
     send_to_client(response,client_fd);
-    // json_object_put(response);
-    
-    fclose(file);
-
- 
-    // Null terminate if it's text
-    return file_size;
+    json_object_put(response);
+    return total;
 }
+
 
 // Write data to file
 // Returns: -1 on error, 0 on success
+// Receives data packets until the client sends stop. Returns 1 when everything was written,
+// 0 on a protocol error (error says which) and -1 when the connection went away.
+static int receive_file_chunks(int client_fd, FILE* file, char* error, long* total) {
+    *total = 0;
+    while (1) {
+        json_object* pkt = receive_request(client_fd);
+        if (pkt == NULL) return -1;
+        json_object *stop_o = NULL, *size_o = NULL;
+        if (!json_object_object_get_ex(pkt, "stop", &stop_o)) {
+            snprintf(error, 1000, "please send stop signal with the data packet");
+            json_object_put(pkt);
+            return 0;
+        }
+        if (json_object_get_int(stop_o) == 1) {
+            json_object_put(pkt);
+            return 1;
+        }
+        if (!json_object_object_get_ex(pkt, "chunk_size", &size_o)) {
+            snprintf(error, 1000, "please send chunk size with the data packet");
+            json_object_put(pkt);
+            return 0;
+        }
+        unsigned char* bytes = NULL;
+        size_t len = 0;
+        if (!packet_bytes(pkt, &bytes, &len)) {
+            snprintf(error, 1000, "the data packet has no readable data");
+            json_object_put(pkt);
+            return 0;
+        }
+        int chunk_size = json_object_get_int(size_o);
+        json_object_put(pkt);
+        if (chunk_size > CHUNK_SIZE || chunk_size < 0 || (size_t)chunk_size != len) {
+            snprintf(error, 1000, chunk_size > CHUNK_SIZE ? "chunk size cannot exceed 2000"
+                                                           : "chunk size does not matches length of the data");
+            free(bytes);
+            return 0;
+        }
+        size_t written = fwrite(bytes, 1, len, file);
+        free(bytes);
+        if (written != len) {
+            snprintf(error, 1000, "some error occurred while writing to the file");
+            return 0;
+        }
+        *total += (long)written;
+    }
+}
+
 int write_file_for_client(int client_fd , char*path ,int append,char* error,int write_size) {
-    json_object*response = json_object_new_object();
     FILE* file = fopen(path, append ? "ab" : "wb");
     if (file == NULL) {
-        strcpy(error,"unabe to open file");
-       
-        json_object_object_add(response , "status",json_object_new_string("failure"));
-        json_object_object_add(response , "error",json_object_new_string(error));
-        json_object_object_add(response , "stop",json_object_new_int(1));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
+        snprintf(error, 1000, "unabe to open file");
+        send_failure(client_fd, error);
         return -1;
     }
+    json_object*ready = json_object_new_object();
+    json_object_object_add(ready , "status",json_object_new_string("success"));
+    json_object_object_add(ready , "stop",json_object_new_int(0));
+    send_to_client(ready,client_fd);
+    json_object_put(ready);
 
-    
-    json_object_object_add(response , "status",json_object_new_string("success"));
-    json_object_object_add(response , "stop",json_object_new_int(0));
-    send_to_client(response,client_fd);
-    // json_object_put(response);
-
-    json_object*stop_object;
-    json_object*data_object;
-    json_object*chunk_size_object;
-    int total_bytes_written =0;
-    int response_code =1;
-    while(1){
-        json_object*client_request = receive_request(client_fd);
-        if(client_request == NULL){
-            fclose(file);
-            return -1;
-        }
-        char data[4096];
-        int chunk_size;
-        int stop;
-        
-        
-        if(json_object_object_get_ex(client_request,"stop",&stop_object)){
-            stop = json_object_get_int(stop_object);
-        }
-        else{
-            strcpy(error ,"please send stop signal with the data packet");
-        
-            json_object_object_add(response , "status",json_object_new_string("failure"));
-            json_object_object_add(response , "error",json_object_new_string(error));
-            json_object_object_add(response , "stop",json_object_new_int(1));
-            send_to_client(response,client_fd);
-            // json_object_put(response);
-            response_code= 0;
-            break;
-        }
-
-        if(stop == 1)break;
-
-        if(json_object_object_get_ex(client_request,"chunk_size",&chunk_size_object)){
-            chunk_size =json_object_get_int(chunk_size_object);
-        }
-        else{
-            strcpy(error ,"please send chunnk size with the data packet");
-            
-            json_object_object_add(response , "status",json_object_new_string("failure"));
-            json_object_object_add(response , "error",json_object_new_string(error));
-            json_object_object_add(response , "stop",json_object_new_int(1));
-            send_to_client(response,client_fd);
-            // json_object_put(response);
-            response_code =0;
-            break;
-        }
-
-      
-        if(json_object_object_get_ex(client_request,"data",&data_object)){
-            strcpy(data,json_object_get_string(data_object));
-        }
-        else{
-            strcpy(error ,"please send chunk size with the data packet");
-           
-            json_object_object_add(response , "status",json_object_new_string("failure"));
-            json_object_object_add(response , "error",json_object_new_string(error));
-            json_object_object_add(response , "stop",json_object_new_int(1));
-            send_to_client(response,client_fd);
-            // json_object_put(response);
-            response_code=0;
-            break;
-        }
-
-        if(chunk_size > CHUNK_SIZE || strlen(data) != chunk_size){
-            if(chunk_size != strlen(data) ){
-                strcpy(error,"chunk size does not matches length of the data");
-            }
-            else strcpy(error ,"chunk size cannot exceed 2000");
-           
-            json_object_object_add(response , "status",json_object_new_string("failure"));
-            json_object_object_add(response , "error",json_object_new_string(error));
-            json_object_object_add(response , "stop",json_object_new_int(1));
-            send_to_client(response,client_fd);
-            // json_object_put(response);
-            response_code= 0;
-            break;
-        }
-
-
-        int bytes_written = fwrite(data,1,chunk_size,file);
-
-        if(bytes_written != chunk_size){
-            strcpy(error,"some error occurred while writing to the file");
-            
-            json_object_object_add(response , "status",json_object_new_string("failure"));
-            json_object_object_add(response , "error",json_object_new_string(error));
-            json_object_object_add(response , "stop",json_object_new_int(1));
-            send_to_client(response,client_fd);
-            // json_object_put(response);
-            response_code=0;
-            break;
-        }
-        total_bytes_written+=bytes_written;
-        
-    }
-
-  
-    // json_object_put(stop_object);
-    // json_object_put(data_object);
-    // json_object_put(chunk_size_object);
-
-    if(response_code == 0){
-        fclose(file);
-        return -1;
-    }
-    else{
-        json_object_object_add(response , "status",json_object_new_string("success"));
-        json_object_object_add(response , "stop",json_object_new_int(1));
-        json_object_object_add(response, "total_bytes_written",json_object_new_int(total_bytes_written));
-        send_to_client(response,client_fd);
-        // json_object_put(response);
-    }
-
+    long total = 0;
+    int rc = receive_file_chunks(client_fd, file, error, &total);
     fclose(file);
-
+    if (rc < 0) return -1;
+    if (rc == 0) {
+        send_failure(client_fd, error);
+        return -1;
+    }
+    json_object*response = json_object_new_object();
+    json_object_object_add(response , "status",json_object_new_string("success"));
+    json_object_object_add(response , "stop",json_object_new_int(1));
+    json_object_object_add(response, "total_bytes_written",json_object_new_int((int)total));
+    send_to_client(response,client_fd);
+    json_object_put(response);
     return 1;
 }
 
+
 int write_file_for_client_large(ClientInfo*client , char*path ,int append,char* error,int write_size,int request_id){
-    int client_fd = client->client_fd;
     FILE* file = fopen(path, append ? "ab" : "wb");
     if (file == NULL) {
-        strcpy(error,"unabe to open file");
+        snprintf(error, 1000, "unabe to open file");
         send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
         return -1;
     }
-
-    json_object*stop_object;
-    json_object*data_object;
-    json_object*chunk_size_object;
-    int total_bytes_written =0;
-    int actual_total_bytes_written=0;
-    char large_data[1000000];
-    char data[4096];
-    while(1){
-        json_object*client_request = receive_request(client_fd);
-        if(client_request == NULL){
-            fclose(file);
-            return -1;
-        }
-        
-        int chunk_size;
-        int stop;
-        int response_code =1;
-        
-        if(json_object_object_get_ex(client_request,"stop",&stop_object)){
-            stop = json_object_get_int(stop_object);
-        }
-        else{
-            strcpy(error ,"please send stop signal with the data packet");
-            send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
-
-            break;
-        }
-
-        if(stop == 1)break;
-
-        if(json_object_object_get_ex(client_request,"chunk_size",&chunk_size_object)){
-            chunk_size =json_object_get_int(chunk_size_object);
-        }
-        else{
-            strcpy(error ,"please send chunk size with the data packet");
-            send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
-            break;
-        }
-
-      
-        if(json_object_object_get_ex(client_request,"data",&data_object)){
-            strcpy(data,json_object_get_string(data_object));
-        }
-        else{
-            strcpy(error ,"please send chunk size with the data packet");
-            send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
-            break;
-        }
-
-        // if(chunk_size > CHUNK_SIZE || strlen(data) != chunk_size){
-        //     if(chunk_size != strlen(data) ){
-        //         strcpy(error,"chunk size does not matches length of the data");
-        //     }
-        //     else strcpy(error ,"chunk size cannot exceed 2000");
-            
-        //     send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
-        //     break;
-        // }
-
-
-        strcat(large_data,data);
-        total_bytes_written+=strlen(data);
-        actual_total_bytes_written+=strlen(data);
-
-        if(total_bytes_written > 1000000 - 10000){
-            fwrite(large_data,1,total_bytes_written,file);
-            total_bytes_written=0;
-            strcpy(large_data,"");
-        }
-       
-    }
-
-    if(total_bytes_written > 0 ) fwrite(large_data,1,total_bytes_written,file);
-
-
-    send_client_work_ack_to_ns(client,"client_related","success",error,1,request_id);
-  
-    // json_object_put(stop_object);
-    // json_object_put(data_object);
-    // json_object_put(chunk_size_object);
-
-    
+    long total = 0;
+    int rc = receive_file_chunks(client->client_fd, file, error, &total);
     fclose(file);
-
-    return 1;
+    // the client has already been told "pending"; the naming server now tells it the outcome
+    if (rc == 1) {
+        send_client_work_ack_to_ns(client,"client_related","success",error,1,request_id);
+        return 1;
+    }
+    if (rc == -1) snprintf(error, 1000, "the connection to the client was lost during the write");
+    send_client_work_ack_to_ns(client,"client_related","failure",error,1,request_id);
+    return -1;
 }
+
 
 // Returns: -1 on error, 0 on success
 int get_file_info(const char* path, file_info_t* info) {
@@ -1923,23 +1737,57 @@ ssize_t read_file_range(const char* path, char* buffer, size_t buffer_size,off_t
 //     return strncmp(path, BASE_DIR, strlen(BASE_DIR)) == 0;
 // }
 
+// the heartbeat thread and the request loop share nm_socket, and a message is two writes
+static pthread_mutex_t nm_send_lock = PTHREAD_MUTEX_INITIALIZER;
+static volatile int nm_lost = 0;
+
 void send_to_naming_server(json_object*data){
     const char* str = json_object_to_json_string(data);
     uint32_t length = strlen(str);
     uint32_t network_length = htonl(length);
     printf("sending to naming server |%s|\n",str);
-    send(nm_socket, &network_length, sizeof(network_length), 0);
-    send(nm_socket, str, length, 0);
+    pthread_mutex_lock(&nm_send_lock);
+    // MSG_NOSIGNAL: report a closed connection as an error instead of raising SIGPIPE
+    if (send(nm_socket, &network_length, sizeof(network_length), MSG_NOSIGNAL) < 0 ||
+        send(nm_socket, str, length, MSG_NOSIGNAL) < 0) {
+        nm_lost = 1;
+    }
+    pthread_mutex_unlock(&nm_send_lock);
+}
+
+#define HEARTBEAT_INTERVAL 5    // must match naming_server_code/headers.h
+
+// a thread of its own, so a long copy in the request loop cannot look like a crash
+static void* send_heartbeats(void* arg) {
+    (void) arg;
+    while (1) {
+        sleep(HEARTBEAT_INTERVAL);
+        json_object* beat = json_object_new_object();
+        json_object_object_add(beat, "type", json_object_new_string("heartbeat"));
+        send_to_naming_server(beat);
+        json_object_put(beat);
+        if (nm_lost) {
+            fprintf(stderr, "lost the naming server, stopping\n");
+            exit(1);
+        }
+    }
+    return NULL;
 }
 
 void send_to_client(json_object*data,int client_fd){
     const char* str = json_object_to_json_string(data);
-    uint32_t length = strlen(str);
+    uint32_t length = (uint32_t)strlen(str);
     uint32_t network_length = htonl(length);
-    printf("sending to client |%s|\n",str);
-    send(client_fd, &network_length, sizeof(network_length), 0);
-    send(client_fd, str, length, 0);
+    printf("sending to client |%.200s|\n",str);
+    if (send(client_fd, (const char*)&network_length, sizeof(network_length), MSG_NOSIGNAL) < 0) return;
+    size_t sent = 0;
+    while (sent < length) {
+        int n = send(client_fd, str + sent, (int)(length - sent), MSG_NOSIGNAL);
+        if (n <= 0) return;
+        sent += (size_t)n;
+    }
 }
+
 
 void add_base(char **path) {
     // Calculate the required length for the new path
@@ -2028,379 +1876,309 @@ char* base64_encode(const unsigned char* data, size_t length) {
         return NULL; // Memory allocation failed
     }
 
-    size_t i, j;
-    for (i = 0, j = 0; i < length;) {
-        uint32_t octet_a = i < length ? data[i++] : 0;
-        uint32_t octet_b = i < length ? data[i++] : 0;
-        uint32_t octet_c = i < length ? data[i++] : 0;
-
-        uint32_t triple = (octet_a << 16) + (octet_b << 8) + octet_c;
+    size_t j = 0;
+    for (size_t i = 0; i < length; i += 3) {
+        uint32_t triple = (uint32_t)data[i] << 16;
+        if (i + 1 < length) triple |= (uint32_t)data[i + 1] << 8;
+        if (i + 2 < length) triple |= data[i + 2];
 
         encoded_data[j++] = base64_table[(triple >> 18) & 0x3F];
         encoded_data[j++] = base64_table[(triple >> 12) & 0x3F];
-        encoded_data[j++] = base64_table[(triple >> 6) & 0x3F];
-        encoded_data[j++] = base64_table[triple & 0x3F];
+        // a group with fewer than 3 input bytes ends in '=' padding
+        encoded_data[j++] = (i + 1 < length) ? base64_table[(triple >> 6) & 0x3F] : '=';
+        encoded_data[j++] = (i + 2 < length) ? base64_table[triple & 0x3F] : '=';
     }
-
-    // Handle padding
-    for (size_t i = 0; i < (encoded_length - j); ++i) {
-        encoded_data[encoded_length - 1 - i] = '=';
-    }
-
-    encoded_data[encoded_length] = '\0'; // Null-terminate the Base64 string
+    encoded_data[j] = '\0';
     return encoded_data;
 }
+// ---------------------------------------------------------------------------------------
+// Binary-safe transfers. File data travels as base64 inside the JSON packets, so a byte
+// that is zero (or not valid UTF-8) survives; packets from older peers without an
+// "encoding" field are still read as plain text.
+// ---------------------------------------------------------------------------------------
+
+static int b64_value(int c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+// Returns the number of bytes decoded (in a malloc'd buffer) or -1 on malformed input.
+static long base64_decode(const char* in, unsigned char** out) {
+    size_t n = strlen(in);
+    unsigned char* buf = (unsigned char*)malloc(n / 4 * 3 + 4);
+    if (buf == NULL) return -1;
+    size_t o = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (in[i] == '=') break;
+        int v = b64_value((unsigned char)in[i]);
+        if (v < 0) { free(buf); return -1; }
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            buf[o++] = (unsigned char)((acc >> bits) & 0xFF);
+        }
+    }
+    *out = buf;
+    return (long)o;
+}
+
+// The bytes a data packet carries.
+static int packet_bytes(json_object* pkt, unsigned char** bytes, size_t* len) {
+    json_object *data_o = NULL, *enc_o = NULL;
+    if (!json_object_object_get_ex(pkt, "data", &data_o)) return 0;
+    const char* s = json_object_get_string(data_o);
+    if (s == NULL) return 0;
+    if (json_object_object_get_ex(pkt, "encoding", &enc_o) && strcmp(json_object_get_string(enc_o), "base64") == 0) {
+        long n = base64_decode(s, bytes);
+        if (n < 0) return 0;
+        *len = (size_t)n;
+        return 1;
+    }
+    *len = strlen(s);
+    *bytes = (unsigned char*)malloc(*len + 1);
+    if (*bytes == NULL) return 0;
+    memcpy(*bytes, s, *len);
+    return 1;
+}
+
+static void send_data_chunk(int fd, const unsigned char* buf, size_t n) {
+    char* encoded = base64_encode(buf, n);
+    if (encoded == NULL) return;
+    json_object*response = json_object_new_object();
+    json_object_object_add(response , "status",json_object_new_string("success"));
+    json_object_object_add(response , "encoding",json_object_new_string("base64"));
+    json_object_object_add(response , "data",json_object_new_string(encoded));
+    json_object_object_add(response , "stop",json_object_new_int(0));
+    json_object_object_add(response , "chunk_size",json_object_new_int((int)n));
+    send_to_client(response, fd);
+    json_object_put(response);
+    free(encoded);
+}
+
+static void send_failure(int fd, const char* message) {
+    json_object*response = json_object_new_object();
+    json_object_object_add(response , "status",json_object_new_string("failure"));
+    json_object_object_add(response , "error",json_object_new_string(message));
+    json_object_object_add(response , "stop",json_object_new_int(1));
+    send_to_client(response, fd);
+    json_object_put(response);
+}
+
+// Only paths inside myserver/ or a replica_<n>/ folder, with no "..", may be read or listed.
+static int is_safe_path(const char* p) {
+    if (p == NULL || p[0] == '\0') return 0;
+    if (p[0] == '/' || p[0] == '\\' || strchr(p, '\\') != NULL || strchr(p, ':') != NULL) return 0;
+    for (const char* q = p; ; ) {
+        const char* e = strchr(q, '/');
+        size_t n = e ? (size_t)(e - q) : strlen(q);
+        if (n == 2 && q[0] == '.' && q[1] == '.') return 0;
+        if (!e) break;
+        q = e + 1;
+    }
+    if (strncmp(p, "myserver", 8) == 0 && (p[8] == '/' || p[8] == '\0')) return 1;
+    if (strncmp(p, "replica_", 8) == 0) return 1;
+    return 0;
+}
+
+// A directory lists what is under it (relative names). A plain file lists itself by name and
+// says so, because its "relative path" is otherwise empty.
+static void build_list_response(const char* raw_path, json_object* response) {
+    char base[1024];
+    snprintf(base, sizeof(base), "%s", raw_path);
+    size_t n = strlen(base);
+    while (n > 0 && base[n - 1] == '/') base[--n] = '\0';
+    struct stat st;
+    if (!is_safe_path(base) || stat(base, &st) != 0) {
+        json_object_object_add(response, "status", json_object_new_string("failure"));
+        json_object_object_add(response, "error", json_object_new_string("no such path"));
+        return;
+    }
+    json_object* paths_array = json_object_new_array();
+    json_object* types_array = json_object_new_array();
+    if (S_ISREG(st.st_mode)) {
+        const char* name = strrchr(base, '/');
+        name = name ? name + 1 : base;
+        json_object_array_add(paths_array, json_object_new_string(name));
+        json_object_array_add(types_array, json_object_new_string("file"));
+        json_object_object_add(response, "base_is_file", json_object_new_boolean(1));
+    } else {
+        add_paths_recursively(base, base, &paths_array, &types_array);
+    }
+    json_object_object_add(response, "status", json_object_new_string("success"));
+    json_object_object_add(response, "paths", paths_array);
+    json_object_object_add(response, "types", types_array);
+}
+
+static int storage_connect(const char* ip, int port) {
+    for (int attempt = 0; attempt < 15; attempt++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0) { close(fd); return -1; }
+        if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return fd;
+        close(fd);
+        sleep(1);       // the other server may still be starting
+    }
+    return -1;
+}
+
+// Ask a storage server for a file and store it, byte for byte, at dest_path. 1 on success.
+static int fetch_remote_file(const char* ip, int port, const char* code, const char* remote_path, const char* dest_path) {
+    int fd = storage_connect(ip, port);
+    if (fd < 0) return 0;
+    char dest[1024];
+    snprintf(dest, sizeof(dest), "%s", dest_path);
+    ensure_path_exists(dest, 0);
+    FILE* out = fopen(dest, "wb");
+    if (out == NULL) { close(fd); return 0; }
+
+    json_object* rq = json_object_new_object();
+    json_object_object_add(rq, "request_code", json_object_new_string(code));
+    json_object_object_add(rq, "path", json_object_new_string(remote_path));
+    json_object_object_add(rq, "client_id", json_object_new_int(-1));
+    send_to_client(rq, fd);
+    json_object_put(rq);
+
+    int ok = 0;
+    while (1) {
+        json_object* r = receive_request(fd);
+        if (r == NULL) break;
+        json_object *stop_o = NULL, *status_o = NULL;
+        if (!json_object_object_get_ex(r, "stop", &stop_o) || !json_object_object_get_ex(r, "status", &status_o)) {
+            json_object_put(r);
+            break;
+        }
+        int success = strcmp(json_object_get_string(status_o), "success") == 0;
+        if (!success) { json_object_put(r); break; }
+        if (json_object_get_int(stop_o) == 1) { ok = 1; json_object_put(r); break; }
+        unsigned char* bytes = NULL;
+        size_t len = 0;
+        if (!packet_bytes(r, &bytes, &len)) { json_object_put(r); break; }
+        size_t w = fwrite(bytes, 1, len, out);
+        free(bytes);
+        json_object_put(r);
+        if (w != len) break;
+    }
+    fclose(out);
+    close(fd);
+    if (!ok) remove(dest);
+    return ok;
+}
+
+// The list of a remote path, or NULL.
+static json_object* list_remote(const char* ip, int port, const char* path) {
+    int fd = storage_connect(ip, port);
+    if (fd < 0) return NULL;
+    json_object* rq = json_object_new_object();
+    json_object_object_add(rq, "request_code", json_object_new_string("list_all"));
+    json_object_object_add(rq, "path", json_object_new_string(path));
+    send_to_client(rq, fd);
+    json_object_put(rq);
+    json_object* r = receive_request(fd);
+    close(fd);
+    if (r == NULL) return NULL;
+    json_object* st = NULL;
+    if (!json_object_object_get_ex(r, "status", &st) || strcmp(json_object_get_string(st), "success") != 0) {
+        json_object_put(r);
+        return NULL;
+    }
+    return r;
+}
+
+// Copy everything listed under list_path on the other server into dest_root. `code` is the
+// read request used for the files, and remote_root is what that request expects as a prefix.
+static int copy_tree(const char* ip, int port, const char* code, const char* list_path,
+                     const char* remote_root, const char* dest_root) {
+    json_object* list = list_remote(ip, port, list_path);
+    if (list == NULL) return 0;
+    json_object *paths = NULL, *types = NULL, *is_file = NULL;
+    if (!json_object_object_get_ex(list, "paths", &paths) || !json_object_object_get_ex(list, "types", &types)) {
+        json_object_put(list);
+        return 0;
+    }
+    int base_is_file = json_object_object_get_ex(list, "base_is_file", &is_file) && json_object_get_boolean(is_file);
+    int ok = 1;
+    int n = (int)json_object_array_length(paths);
+    for (int i = 0; i < n; i++) {
+        const char* rel = json_object_get_string(json_object_array_get_idx(paths, i));
+        const char* type = json_object_get_string(json_object_array_get_idx(types, i));
+        char source[1100], dest[1100];
+        if (base_is_file) {
+            snprintf(source, sizeof(source), "%s", remote_root);
+        } else {
+            snprintf(source, sizeof(source), "%s%s%s", remote_root, remote_root[0] ? "/" : "", rel);
+        }
+        snprintf(dest, sizeof(dest), "%s/%s", dest_root, rel);
+        if (strcmp(type, "directory") == 0) {
+            ensure_path_exists(dest, 1);
+            continue;
+        }
+        if (!fetch_remote_file(ip, port, code, source, dest)) ok = 0;
+    }
+    json_object_put(list);
+    return ok;
+}
+
+// "copy": bring a file or the contents of a directory from another storage server into
+// destination_path (which already carries the myserver/ prefix). Returns 1 on success.
 int copy_from_another_storage_server(char*storage_ip,int storage_port,char*path,char*destination_path){
-
-    int sock_fd, bytes_received, total_bytes = 0;
-    struct sockaddr_in server_addr;
-    FILE* dest_file = NULL;
-    
-    // Create socket
-    sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        return -1;
-    }
-    
-    // Set up server address structure
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(storage_port);
-    if (inet_pton(AF_INET, storage_ip, &server_addr.sin_addr) <= 0) {
-        close(sock_fd);
-        return -1;
-    }
-    
-    // Connect to server
-    if (connect(sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-        close(sock_fd);
-        return -1;
-    } 
-
-    // First, send list request to get all paths
-    json_object* list_request = json_object_new_object();
-    json_object_object_add(list_request, "request_code", json_object_new_string("list_all"));
-    char new_path[1024]; // Temporary buffer for the new path
-    snprintf(new_path, sizeof(new_path), "myserver/%s", path);
-    json_object_object_add(list_request, "path", json_object_new_string(new_path));
-    
-    // Send list request
-    send_to_client(list_request, sock_fd);
-    
-    // Get response with file list
-    json_object* list_response = receive_request(sock_fd);
-    if (list_response == NULL) {
-        close(sock_fd);
-        return -1;
-    }
-    // Extract paths array from response
-    json_object* paths_array;
-    json_object* types_array;  // Array indicating if each path is file or directory
-    if (!json_object_object_get_ex(list_response, "paths", &paths_array) ||
-        !json_object_object_get_ex(list_response, "types", &types_array)) {
-        close(sock_fd);
-        return -1;
-    }
-    
-    ensure_path_exists(destination_path,0);
-    
-    // Iterate through each path and copy it
-    int success = 1;
-    int array_length = json_object_array_length(paths_array);
-    
-    for (int i = 0; i < array_length; i++) {
-        json_object* path_obj = json_object_array_get_idx(paths_array, i);
-        json_object* type_obj = json_object_array_get_idx(types_array, i);
-        
-        const char* relative_path = json_object_get_string(path_obj);
-        const char* type = json_object_get_string(type_obj);
-        
-        // Construct source and destination paths
-        char full_source_path[512];
-        char full_dest_path[512];
-        snprintf(full_source_path, sizeof(full_source_path), "%s/%s", path, relative_path);
-        snprintf(full_dest_path, sizeof(full_dest_path), "%s/%s", destination_path, relative_path);
-        printf("%s\n",full_dest_path);
-        if (strcmp(type, "directory") == 0) {
-            // If it's a directory, just ensure it exists
-            ensure_path_exists(full_dest_path,1);
-            continue;
-        }
-
-        // For files, create a new connection and copy content
-        int new_sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (new_sock_fd < 0) continue;
-
-        if (connect(new_sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-            close(new_sock_fd);
-            continue;
-        }
-
-        // Ensure directory exists for this file
-        ensure_path_exists(full_dest_path,0);
-
-        
-        // Send read request for this file
-        json_object* read_request = json_object_new_object();
-        json_object_object_add(read_request, "request_code", json_object_new_string("read"));
-        json_object_object_add(read_request, "path", json_object_new_string(full_source_path));
-        json_object_object_add(read_request, "client_id", json_object_new_int(-1));
-        
-        send_to_client(read_request, new_sock_fd);
-
-        // Copy file content
-        char buffer[100000];
-        strcpy(buffer, "");
-        int append_it = 0;
-        int res = 1;
-
-        // File copying logic...
-        while (1) {
-            json_object* response = receive_request(new_sock_fd);
-            if (response == NULL) {
-                res = 0;
-                break;
-            }
-
-            json_object* stop_object;
-            json_object* status_object;
-            json_object* error_object;
-            json_object* data_object;
-
-            int stop;
-            char status[100];
-            
-            if (!json_object_object_get_ex(response, "stop", &stop_object) ||
-                !json_object_object_get_ex(response, "status", &status_object)) {
-                res = 0;
-                break;
-            }
-
-            stop = json_object_get_int(stop_object);
-            strcpy(status, json_object_get_string(status_object));
-
-            if (strcmp(status, "failure") == 0) {
-                res = 0;
-                break;
-            }
-            else if (strcmp(status, "success") == 0) {
-                if (stop == 1) break;
-                
-                char temp_buffer[2*CHUNK_SIZE];
-                if (json_object_object_get_ex(response, "data", &data_object)) {
-                    strcpy(temp_buffer, json_object_get_string(data_object));
-                    strcat(buffer, temp_buffer);
-                    if (strlen(buffer) > 100000 - 10000) {
-                        simple_write_to_file(buffer, full_dest_path, append_it);
-                        append_it = 1;
-                        strcpy(buffer,"");
-                    }
-                }
-                else {
-                    res = 0;
-                    break;
-                }
-            }
-            else {
-                res = 0;
-                break;
-            }
-        }
-
-        if (res == 1) {
-            simple_write_to_file(buffer, full_dest_path, append_it);
-        }
-        else {
-            success = 0;
-        }
-
-        // json_object_put(read_request);
-        close(new_sock_fd);
-    }
-
-    printf("copying of data is complete\n");
-    // json_object_put(list_request);
-    // json_object_put(list_response);
-    close(sock_fd);
-    return success;
-    
+    char list_path[1100], dest_root[1100];
+    snprintf(list_path, sizeof(list_path), "myserver/%s", path);
+    snprintf(dest_root, sizeof(dest_root), "%s", destination_path);
+    size_t n = strlen(dest_root);
+    while (n > 1 && dest_root[n - 1] == '/') dest_root[--n] = '\0';
+    ensure_path_exists(dest_root, 1);
+    // "read" adds the myserver/ prefix itself, so its paths are relative to it
+    int ok = copy_tree(storage_ip, storage_port, "read", list_path, path, dest_root);
+    printf("copying of data is %s\n", ok ? "complete" : "FAILED");
+    return ok;
 }
 
-int copy_replica_from_another_storage_server(char*storage_ip,int storage_port,char*path,char*destination_path,char*replica_path){
-
-    int sock_fd, bytes_received, total_bytes = 0;
-    struct sockaddr_in server_addr;
-    FILE* dest_file = NULL;
-    
-    // Create socket
-    sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        return -1;
-    }
-    
-    // Set up server address structure
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(storage_port);
-    if (inet_pton(AF_INET, storage_ip, &server_addr.sin_addr) <= 0) {
-        close(sock_fd);
-        return -1;
-    }
-    
-    // Connect to server
-    if (connect(sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-        close(sock_fd);
-        return -1;
-    } 
-
-    // First, send list request to get all paths
-    json_object* list_request = json_object_new_object();
-    json_object_object_add(list_request, "request_code", json_object_new_string("list_all"));
-    char new_path[1024]; // Temporary buffer for the new path
-    snprintf(new_path, sizeof(new_path), "%s%s",replica_path ,path);
-    json_object_object_add(list_request, "path", json_object_new_string(new_path));
-    
-    // Send list request
-    send_to_client(list_request, sock_fd);
-    
-    // Get response with file list
-    json_object* list_response = receive_request(sock_fd);
-    if (list_response == NULL) {
-        close(sock_fd);
-        return -1;
-    }
-    // Extract paths array from response
-    json_object* paths_array;
-    json_object* types_array;  // Array indicating if each path is file or directory
-    if (!json_object_object_get_ex(list_response, "paths", &paths_array) ||
-        !json_object_object_get_ex(list_response, "types", &types_array)) {
-        close(sock_fd);
-        return -1;
-    }
-    
-    ensure_path_exists(destination_path,0);
-    
-    // Iterate through each path and copy it
-    int success = 1;
-    int array_length = json_object_array_length(paths_array);
-    
-    for (int i = 0; i < array_length; i++) {
-        json_object* path_obj = json_object_array_get_idx(paths_array, i);
-        json_object* type_obj = json_object_array_get_idx(types_array, i);
-        
-        const char* relative_path = json_object_get_string(path_obj);
-        const char* type = json_object_get_string(type_obj);
-        
-        // Construct source and destination paths
-        char full_source_path[512];
-        char full_dest_path[512];
-        snprintf(full_source_path, sizeof(full_source_path), "%s%s", new_path, relative_path);
-        snprintf(full_dest_path, sizeof(full_dest_path), "%s%s", destination_path, relative_path);
-        printf("%s\n",full_dest_path);
-        if (strcmp(type, "directory") == 0) {
-            // If it's a directory, just ensure it exists
-            ensure_path_exists(full_dest_path,1);
-            continue;
-        }
-
-        // For files, create a new connection and copy content
-        int new_sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (new_sock_fd < 0) continue;
-
-        if (connect(new_sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-            close(new_sock_fd);
-            continue;
-        }
-
-        // Ensure directory exists for this file
-        ensure_path_exists(full_dest_path,0);
-
-        
-        // Send read request for this file
-        json_object* read_request = json_object_new_object();
-        json_object_object_add(read_request, "request_code", json_object_new_string("read2"));
-        json_object_object_add(read_request, "path", json_object_new_string(full_source_path));
-        json_object_object_add(read_request, "client_id", json_object_new_int(-1));
-        
-        send_to_client(read_request, new_sock_fd);
-
-        // Copy file content
-        char buffer[100000];
-        strcpy(buffer, "");
-        int append_it = 0;
-        int res = 1;
-
-        // File copying logic...
-        while (1) {
-            json_object* response = receive_request(new_sock_fd);
-            if (response == NULL) {
-                res = 0;
-                break;
-            }
-
-            json_object* stop_object;
-            json_object* status_object;
-            json_object* error_object;
-            json_object* data_object;
-
-            int stop;
-            char status[100];
-            
-            if (!json_object_object_get_ex(response, "stop", &stop_object) ||
-                !json_object_object_get_ex(response, "status", &status_object)) {
-                res = 0;
-                break;
-            }
-
-            stop = json_object_get_int(stop_object);
-            strcpy(status, json_object_get_string(status_object));
-
-            if (strcmp(status, "failure") == 0) {
-                res = 0;
-                break;
-            }
-            else if (strcmp(status, "success") == 0) {
-                if (stop == 1) break;
-                
-                char temp_buffer[2*CHUNK_SIZE];
-                if (json_object_object_get_ex(response, "data", &data_object)) {
-                    strcpy(temp_buffer, json_object_get_string(data_object));
-                    strcat(buffer, temp_buffer);
-                    if (strlen(buffer) > 100000 - 10000) {
-                        simple_write_to_file(buffer, full_dest_path, append_it);
-                        append_it = 1;
-                        strcpy(buffer,"");
-                    }
-                }
-                else {
-                    res = 0;
-                    break;
-                }
-            }
-            else {
-                res = 0;
-                break;
-            }
-        }
-
-        if (res == 1) {
-            simple_write_to_file(buffer, full_dest_path, append_it);
-        }
-        else {
-            success = 0;
-        }
-
-        // json_object_put(read_request);
-        close(new_sock_fd);
-    }
-
-    printf("copying of data is complete\n");
-    // json_object_put(list_request);
-    // json_object_put(list_response);
-    close(sock_fd);
-    return success;
-    
+// "copy1": a server that lost its disk pulls everything back from replica_<id>/ on a backup.
+static int restore_from_replica(const char* ip, int port, const char* replica_folder) {
+    char folder[1100];
+    snprintf(folder, sizeof(folder), "%s", replica_folder);
+    size_t n = strlen(folder);
+    while (n > 0 && folder[n - 1] == '/') folder[--n] = '\0';
+    if (!is_safe_path(folder)) return 0;
+    ensure_path_exists("myserver/x", 0);
+    return copy_tree(ip, port, "read2", folder, folder, "myserver");
 }
+
+// "replica": copy the listed paths of another server into parent_directory (replica_<id>/).
+int backup_files_from_storage_server(char *storage_ip, int storage_port, json_object *paths_array, json_object *types_array,char*parent_directory) {
+    int fd = storage_connect(storage_ip, storage_port);    // wait until the primary is reachable
+    if (fd < 0) return -1;
+    close(fd);
+    int success = 1;
+    int array_length = (int)json_object_array_length(paths_array);
+    for (int i = 0; i < array_length; i++) {
+        const char* relative_path = json_object_get_string(json_object_array_get_idx(paths_array, i));
+        const char* type = json_object_get_string(json_object_array_get_idx(types_array, i));
+        char full_dest_path[1100];
+        snprintf(full_dest_path, sizeof(full_dest_path), "%s%s", parent_directory, relative_path);
+        if (strcmp(type, "directory") == 0) {
+            ensure_path_exists(full_dest_path, 1);
+            continue;
+        }
+        if (!fetch_remote_file(storage_ip, storage_port, "read", relative_path, full_dest_path)) success = 0;
+    }
+    return success;
+}
+
+
+
+
 
 int simple_write_to_file(char *buffer, char *path, int append) {
     // Determine the mode based on the append flag
@@ -2501,7 +2279,7 @@ int directory_exists(const char* path) {
     return found;
 }
 void ensure_path_exists(char* path, int is_directory) {
-    char tmp[256];
+    char tmp[1024];
     char* p = NULL;
     size_t len;
     struct stat path_stat;
@@ -2576,165 +2354,15 @@ int is_path_in_current_directory(char* given_path) {
     // Check if the resolved path starts with the current directory path
     size_t current_dir_len = strlen(current_dir);
     if (strncmp(current_dir, resolved_path, current_dir_len) == 0 &&
-        (resolved_path[current_dir_len] == '/' || resolved_path[current_dir_len] == '\0')) {
+        (resolved_path[current_dir_len] == '/' || resolved_path[current_dir_len] == '\\' || resolved_path[current_dir_len] == '\0')) {
         return 1; // The path is inside the current directory
     } else {
         return 0; // The path is outside the current directory
     }
 }
 
-int backup_files_from_storage_server(char *storage_ip, int storage_port, json_object *paths_array, json_object *types_array,char*parent_directory) {
-    
-    int sock_fd;
-    struct sockaddr_in server_addr;
-    
-    // Create initial socket for testing connection
-    sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock_fd < 0) {
-        return -1;
-    }
-    printf("1\n");
-    // Set up server address structure
-    memset(&server_addr, 0, sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(storage_port);
-    if (inet_pton(AF_INET, storage_ip, &server_addr.sin_addr) <= 0) {
-        close(sock_fd);
-        return -1;
-    }
-    printf("2\n");
-    
-    int retries = 0;
-    // Test connection to server
-    while(connect(sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0 && retries < 50) {
-       
-        // printf("%s %d hello\n",storage_ip,storage_port);
-        // close(sock_fd);
-        // return -1;
-        sleep(0.2);
-    }
-    if(retries >= 50){
-        close(sock_fd);
-        return -1;
-    }
-    close(sock_fd); // Close test connection
-    
-   
-    printf("2.5\n");
-    // Iterate through each path and copy it
-    int success = 1;
-    int array_length = json_object_array_length(paths_array);
-    printf("3\n");
-    for (int i = 0; i < array_length; i++) {
-        json_object* path_obj = json_object_array_get_idx(paths_array, i);
-        json_object* type_obj = json_object_array_get_idx(types_array, i);
-        
-        const char* relative_path = json_object_get_string(path_obj);
-        const char* type = json_object_get_string(type_obj);
-        
-        // Construct destination path
-        char full_dest_path[512];
-        snprintf(full_dest_path, sizeof(full_dest_path), "%s%s", parent_directory, relative_path);
-        printf("%s\n",full_dest_path);
-        if (strcmp(type, "directory") == 0) {
-            // If it's a directory, just ensure it exists
-            ensure_path_exists(full_dest_path,1);
-            continue;
-        }
 
-        // For files, create a new connection and copy content
-        int new_sock_fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (new_sock_fd < 0) continue;
 
-        if (connect(new_sock_fd, (struct sockaddr*)&server_addr, sizeof(server_addr)) < 0) {
-            close(new_sock_fd);
-            continue;
-        }
-
-        // Ensure directory exists for this file
-        ensure_path_exists(full_dest_path,0);
-
-        // Send read request for this file
-        json_object* read_request = json_object_new_object();
-        json_object_object_add(read_request, "request_code", json_object_new_string("read"));
-        json_object_object_add(read_request, "path", json_object_new_string(relative_path));
-        json_object_object_add(read_request,"client_id",json_object_new_int(-1));
-        
-        send_to_client(read_request, new_sock_fd);
-
-        // Copy file content
-        char buffer[100000];
-        strcpy(buffer, "");
-        int append_it = 0;
-        int res = 1;
-
-        // File copying logic
-        while (1) {
-            json_object* response = receive_request(new_sock_fd);
-            if (response == NULL) {
-                res = 0;
-                break;
-            }
-
-            json_object* stop_object;
-            json_object* status_object;
-            json_object* data_object;
-
-            int stop;
-            char status[100];
-            
-            if (!json_object_object_get_ex(response, "stop", &stop_object) ||
-                !json_object_object_get_ex(response, "status", &status_object)) {
-                res = 0;
-                break;
-            }
-
-            stop = json_object_get_int(stop_object);
-            strcpy(status, json_object_get_string(status_object));
-
-            if (strcmp(status, "failure") == 0) {
-                res = 0;
-                break;
-            }
-            else if (strcmp(status, "success") == 0) {
-                if (stop == 1) break;
-                
-                char temp_buffer[2*CHUNK_SIZE];
-                if (json_object_object_get_ex(response, "data", &data_object)) {
-                    strcpy(temp_buffer, json_object_get_string(data_object));
-                    strcat(buffer, temp_buffer);
-                    if (strlen(buffer) > 100000 - 10000) {
-                        simple_write_to_file(buffer, full_dest_path, append_it);
-                        append_it = 1;
-                        buffer[0] = '\0';
-                    }
-                }
-                else {
-                    res = 0;
-                    break;
-                }
-            }
-            else {
-                res = 0;
-                break;
-            }
-            
-            // json_object_put(response);
-        }
-
-        if (res == 1) {
-            simple_write_to_file(buffer, full_dest_path, append_it);
-        }
-        else {
-            success = 0;
-        }
-
-        // json_object_put(read_request);
-        close(new_sock_fd);
-    }
-
-    return success;
-}
 
 void print_binary(const unsigned char *data, size_t length) {
     for (size_t i = 0; i < length; i++) {
